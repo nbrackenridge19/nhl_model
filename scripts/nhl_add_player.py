@@ -36,55 +36,79 @@ VALID_ROUNDS = {"1", "2", "3", "4", "5", "6", "7", "U"}
 
 REPO = "nbrackenridge19/nhl_model"
 DASHBOARD_WORKFLOW = "dashboard.yml"
-DASHBOARD_REF = "main"
+RESULTS_WORKFLOW = "daily-results.yml"
+WORKFLOW_REF = "main"
 
-# Number of changes committed in this run. When it is above zero, main() starts the dashboard workflow once at the end.
+# Number of changes committed in this run. When it is above zero, main() starts the recalculation and the dashboard
+# workflow once at the end.
 CHANGES = {"n": 0}
 
 
 # --------------------------- helpers ---------------------------
 
 def save(conn):
-    """Commit and remember that something changed, so the dashboard gets regenerated at the end of the run."""
+    """Commit and remember that something changed, so results and the dashboard get updated at the end of the run."""
     conn.commit()
     CHANGES["n"] += 1
 
 
-def refresh_dashboard():
-    """Start the 'Generate dashboard' GitHub Actions workflow so the dashboard picks up what was just saved.
-    Best-effort: a failure here is reported but never affects the data already committed.
+def start_workflow(workflow, label, inputs=None):
+    """Start a GitHub Actions workflow. Best-effort: returns False (after printing why) if it could not be started;
+    a failure here never affects the data already committed.
 
     Needs ONE of:
       - GITHUB_TOKEN (or GH_TOKEN) set to a personal access token with Actions: read and write on the repo, or
-      - the GitHub CLI ('gh') installed and signed in (gh auth login).
-    With neither, it prints what to do by hand. The dashboard's own 10-minute schedule is the backup (7am-1am ET)."""
+      - the GitHub CLI ('gh') installed and signed in (gh auth login)."""
+    inputs = inputs or {}
     token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
     try:
         if token:
+            body = {"ref": WORKFLOW_REF}
+            if inputs:
+                body["inputs"] = inputs
             req = urllib.request.Request(
-                f"https://api.github.com/repos/{REPO}/actions/workflows/{DASHBOARD_WORKFLOW}/dispatches",
-                data=json.dumps({"ref": DASHBOARD_REF}).encode(),
+                f"https://api.github.com/repos/{REPO}/actions/workflows/{workflow}/dispatches",
+                data=json.dumps(body).encode(),
                 headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
                          "X-GitHub-Api-Version": "2022-11-28", "Content-Type": "application/json"},
                 method="POST")
             with urllib.request.urlopen(req, timeout=30) as resp:
-                if resp.status == 204:
-                    print("Dashboard refresh started.")
-                    return
-                print(f"Dashboard refresh: unexpected response {resp.status}.")
+                if resp.status in (200, 204):
+                    print(f"{label} started.")
+                    return True
+                print(f"{label}: unexpected response {resp.status}.")
         elif shutil.which("gh"):
-            res = subprocess.run(["gh", "workflow", "run", DASHBOARD_WORKFLOW, "--repo", REPO],
-                                 capture_output=True, text=True, timeout=60)
+            cmd = ["gh", "workflow", "run", workflow, "--repo", REPO, "--ref", WORKFLOW_REF]
+            for key, value in inputs.items():
+                cmd += ["-f", f"{key}={value}"]
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
             if res.returncode == 0:
-                print("Dashboard refresh started.")
-                return
-            print("Dashboard refresh via gh failed: " + (res.stderr or res.stdout).strip())
+                print(f"{label} started.")
+                return True
+            print(f"{label} via gh failed: " + (res.stderr or res.stdout).strip())
         else:
-            print("Dashboard NOT refreshed automatically: no GITHUB_TOKEN and no 'gh' found.")
+            print(f"{label} NOT started automatically: no GITHUB_TOKEN and no 'gh' found.")
     except Exception as e:  # network, auth, timeout -- never let this hide that the data was saved
-        print(f"Dashboard refresh failed: {e}")
-    print(f"Your changes are saved. Start it by hand (GitHub > Actions > Generate dashboard > Run workflow), "
-          f"or it refreshes on its own within ~10 minutes.")
+        print(f"{label} failed to start: {e}")
+    return False
+
+
+def refresh_results_and_dashboard():
+    """Start both updates after changes are saved:
+      1. The recalculation: the results workflow in refresh-only mode (no ingest). It rebuilds the stored results
+         that completed games, season totals and bankroll are read from, then refreshes the dashboard again.
+      2. An immediate dashboard refresh, so upcoming games show the change without waiting for step 1."""
+    recalc = start_workflow(RESULTS_WORKFLOW, "Recalculation", {"dry_run": "false", "refresh_only": "true"})
+    dashboard = start_workflow(DASHBOARD_WORKFLOW, "Dashboard refresh")
+    if recalc:
+        print("Completed-game results update when the recalculation finishes (several minutes); "
+              "the dashboard then refreshes again on its own.")
+    else:
+        print("Your changes are saved. Start the recalculation by hand: GitHub > Actions > NHL Daily Results Ingest "
+              "> Run workflow, with dry_run = false and refresh_only = true.")
+    if not dashboard:
+        print("Start the dashboard by hand (GitHub > Actions > Generate dashboard > Run workflow), "
+              "or wait for its next scheduled refresh.")
 
 
 def get_conn():
@@ -493,10 +517,10 @@ def main():
         print(f"\nStill open: {left[0]} unmatched, {left[1]} no stats, {left[2]} results-side.")
     finally:
         conn.close()
-        # In the finally block so that stopping partway (Ctrl+C) after saving some players still refreshes it.
+        # In the finally block so that stopping partway (Ctrl+C) after saving some players still updates both.
         if CHANGES["n"]:
-            print(f"\n{CHANGES['n']} change(s) saved. Refreshing the dashboard...")
-            refresh_dashboard()
+            print(f"\n{CHANGES['n']} change(s) saved. Starting the recalculation and dashboard refresh...")
+            refresh_results_and_dashboard()
 
 
 if __name__ == "__main__":

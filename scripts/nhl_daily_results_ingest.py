@@ -173,6 +173,8 @@ REGRESSION_CONSTANTS_BY_SEASON = {
 }
 LOOKBACK_DAYS = int(os.environ.get("LOOKBACK_DAYS", "7"))
 REFRESH_EXPERIMENTAL = os.environ.get("REFRESH_EXPERIMENTAL", "false").strip().lower() == "true"
+# Skip the ingest and only refresh the materialized views (nhl_add_player.py asks for this after saving a player).
+REFRESH_ONLY = os.environ.get("REFRESH_ONLY", "false").strip().lower() == "true"
 REFRESH_ATTEMPTS = 3  # tries per materialized view before the run fails
 REFRESH_RETRY_WAIT_SECONDS = 120  # long enough for a restarting database to accept connections again
 
@@ -1260,6 +1262,15 @@ def main():
 
     if not os.environ.get("PGHOST"):
         print("No PGHOST set — nothing to do.")
+        return
+
+    if REFRESH_ONLY:
+        print("REFRESH_ONLY: no games are ingested; recalculating the stored results.")
+        if DRY_RUN:
+            print("[dry-run] would refresh the materialized view chain.")
+        else:
+            refresh_materialized_views(get_db_conn)
+        print("Done.")
         return
 
     conn = get_db_conn()
