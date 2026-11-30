@@ -24,6 +24,14 @@ on:
         required: false
         default: ''
         type: string
+      refresh_only:
+        description: 'true = no ingest, only recalculate stored results (used by nhl_add_player.py)'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
 
 permissions:
   contents: read
@@ -59,6 +67,7 @@ jobs:
           PGPORT: ${{ secrets.PGPORT }}
           DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
           INGEST_DATE: ${{ github.event.inputs.ingest_date }}
+          REFRESH_ONLY: ${{ github.event.inputs.refresh_only || 'false' }}
         run: python scripts/nhl_daily_results_ingest.py
 
       # Regenerate the dashboard as soon as the ingest finishes (the ingest refreshes the materialized views
