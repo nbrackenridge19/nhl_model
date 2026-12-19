@@ -1,0 +1,96 @@
+name: NHL T-10 Alert (provisional bet alert to Telegram)
+
+# Fires at puck drop minus 10 minutes. The Cloudflare Worker only knows one kind of alarm (it dispatches the
+# "t5-trigger" event at start_time_iso minus 5 minutes), so nhl_t5_scheduler.py registers a SECOND alarm per game under
+# the id "<game_id>_t10" with the start time shifted 5 minutes earlier. That alarm lands here: this workflow runs only
+# when the dispatched game_id ends in "_t10", and t5-trigger.yml skips those same dispatches.
+#
+# Runs, in this order, for the one dispatched game:
+#   1. nhl_lineup_goalie_ingest.py (RUN_MODE=preliminary, TARGET_GAME_ID set): re-reads DailyFaceoff for just this game
+#      and REPLACES its live 'preliminary' lineup/goalie rows. Freezes nothing; the T-5 run is still the one freeze.
+#   2. nhl_bet_alert.py (STAGE=t10): previews the signal with the live DraftKings line (not stored) and, if a team is a
+#      bet, sends one Telegram message. Writes only a bet_alerts row.
+#
+# If step 1 fails (DailyFaceoff refuses a request) step 2 still runs on the last live rows, and the alert flags
+# the age of the goalie data.
+#
+# Needs secrets: PGHOST, PGUSER, PGPASSWORD, PGDATABASE, PGPORT, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID.
+#
+# DRY_RUN defaults to false for a real dispatch (nothing else would start this run). Use workflow_dispatch with
+# dry_run=true to test: it prints the Telegram message instead of sending it and writes nothing except the preliminary
+# lineup/goalie refresh (dry run skips that too).
+
+on:
+  repository_dispatch:
+    types: [t5-trigger]
+  workflow_dispatch:
+    inputs:
+      game_id:
+        description: 'game_id to test with (e.g. 2627_2627559)'
+        required: true
+      dry_run:
+        description: 'Dry run (true = no DB writes, message printed instead of sent)'
+        required: true
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+
+permissions:
+  contents: read
+
+jobs:
+  t10-alert:
+    if: github.event_name == 'workflow_dispatch' || endsWith(github.event.client_payload.game_id, '_t10')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: .github/workflows/t10-trigger.yml
+
+      - name: Install dependencies
+        run: pip install requests psycopg2-binary beautifulsoup4
+
+      - name: Resolve game_id and dry_run for this run
+        id: params
+        env:
+          RAW_GAME_ID: ${{ github.event.client_payload.game_id || github.event.inputs.game_id }}
+        run: |
+          GAME_ID="${RAW_GAME_ID%_t10}"
+          echo "game_id=${GAME_ID}" >> "$GITHUB_OUTPUT"
+          echo "dry_run=${{ github.event.inputs.dry_run || 'false' }}" >> "$GITHUB_OUTPUT"
+          echo "dispatched id: ${RAW_GAME_ID} -> game_id: ${GAME_ID}"
+
+      - name: Refresh this game's live lineup/goalie rows (nothing freezes)
+        env:
+          PGHOST: ${{ secrets.PGHOST }}
+          PGUSER: ${{ secrets.PGUSER }}
+          PGPASSWORD: ${{ secrets.PGPASSWORD }}
+          PGDATABASE: ${{ secrets.PGDATABASE }}
+          PGPORT: ${{ secrets.PGPORT }}
+          DRY_RUN: ${{ steps.params.outputs.dry_run }}
+          RUN_MODE: preliminary
+          TARGET_GAME_ID: ${{ steps.params.outputs.game_id }}
+        run: python scripts/nhl_lineup_goalie_ingest.py
+
+      - name: Send provisional bet alert
+        env:
+          PGHOST: ${{ secrets.PGHOST }}
+          PGUSER: ${{ secrets.PGUSER }}
+          PGPASSWORD: ${{ secrets.PGPASSWORD }}
+          PGDATABASE: ${{ secrets.PGDATABASE }}
+          PGPORT: ${{ secrets.PGPORT }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          DRY_RUN: ${{ steps.params.outputs.dry_run }}
+          STAGE: t10
+          TARGET_GAME_ID: ${{ steps.params.outputs.game_id }}
+        run: python scripts/nhl_bet_alert.py
