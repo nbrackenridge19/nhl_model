@@ -13,6 +13,10 @@ A game's snapshot is a LIVE row until the T-5 freeze, then a final row:
     ('confirmed' row exists) or puck drop has passed (games.start_time, filled in by nhl_t5_scheduler.py).
     A failed fetch, an empty page, or a goalie DailyFaceoff hasn't listed never wipes an existing row.
 
+  RUN_MODE=preliminary + TARGET_GAME_ID  (t10-trigger.yml, fired by the Cloudflare Worker at T-10)
+    The same live refresh, limited to that one game's two teams and its date's goalie page, so the T-10 bet alert
+    sees DailyFaceoff as of T-10. Still freezes nothing.
+
   RUN_MODE=confirmed + TARGET_GAME_ID  (t5-trigger.yml, fired by the Cloudflare Worker at T-5)
     FINAL FREEZE for that one game. Reads DailyFaceoff right now and REPLACES the game's 'confirmed' rows with
     whatever DailyFaceoff shows -- whatever its status (Confirmed / Likely / blank); the status is stored in
@@ -83,7 +87,7 @@ TARGET_GAME_ID = os.environ.get("TARGET_GAME_ID", "").strip() or None
 if RUN_MODE == "confirmed" and not TARGET_GAME_ID:
     raise SystemExit("RUN_MODE=confirmed is the T-5 final freeze and requires TARGET_GAME_ID "
                      "(use RUN_MODE=freeze_missed for the morning safety net).")
-if RUN_MODE != "confirmed":
+if RUN_MODE == "freeze_missed":
     TARGET_GAME_ID = None
 FREEZE_GRACE_MINUTES = int(os.environ.get("FREEZE_GRACE_MINUTES", "15"))
 
@@ -396,7 +400,7 @@ def lineup_snapshot_pass(conn, today, queue_rows):
     slug_by_code = {v: k for k, v in TEAM_SLUGS.items()}
 
     targets = []  # (slug, team_code, game_id)
-    if RUN_MODE == "confirmed":
+    if TARGET_GAME_ID:
         info = game_by_id(conn, TARGET_GAME_ID)
         if info is None:
             print(f"  TARGET_GAME_ID={TARGET_GAME_ID}: not found in games table -- nothing to do")
@@ -452,7 +456,7 @@ def goalie_snapshot_pass(conn, today, queue_rows):
     snap_type = "confirmed" if RUN_MODE == "confirmed" else "preliminary"
 
     target_home_away = None
-    if RUN_MODE == "confirmed":
+    if TARGET_GAME_ID:
         info = game_by_id(conn, TARGET_GAME_ID)
         if info is None:
             print(f"  TARGET_GAME_ID={TARGET_GAME_ID}: not found in games table -- nothing to do")

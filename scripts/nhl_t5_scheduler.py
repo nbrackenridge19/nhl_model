@@ -78,6 +78,11 @@ SCOREBOARD_URL = "https://site.web.api.espn.com/apis/site/v2/sports/hockey/nhl/s
 # ESPN event statuses meaning "this game is not happening on this date".
 DEAD_STATUSES = {"STATUS_POSTPONED", "STATUS_CANCELED", "STATUS_CANCELLED", "STATUS_RESCHEDULED"}
 
+# T-10 bet-alert alarm (see nhl_bet_alert.py). Set T10_ENABLED=false to stop scheduling it.
+T10_ENABLED = os.environ.get("T10_ENABLED", "true").strip().lower() != "false"
+T10_SUFFIX = "_t10"
+T10_EXTRA_MINUTES = 5  # the Worker already subtracts 5; 5 more gives puck drop minus 10
+
 WORKER_URL = os.environ.get("WORKER_URL", "").rstrip("/")
 SCHEDULE_SECRET = os.environ.get("SCHEDULE_SECRET", "")
 
@@ -275,6 +280,16 @@ def main():
             print(f"  {e['away']} @ {e['home']} ({game_id}) start={start_iso}: {status} -- {detail}")
             if ok:
                 scheduled += 1
+            if T10_ENABLED:
+                # Second alarm for the provisional bet alert. The Worker fires every alarm at (start_time_iso - 5 min)
+                # and knows nothing about stages, so a start time shifted 5 minutes earlier under the id
+                # "<game_id>_t10" lands at puck drop minus 10. The dispatched run is told apart by that suffix
+                # (t10-trigger.yml runs it, t5-trigger.yml ignores it). Re-POSTing after it has fired is harmless:
+                # the Worker records fired_for_start per id and skips an unchanged start time, and a game first seen
+                # inside the last 10 minutes simply gets a late T-10 alert right away.
+                t10_iso = (e["start"] - timedelta(minutes=T10_EXTRA_MINUTES)).isoformat().replace("+00:00", "Z")
+                ok10, detail10 = schedule_worker_alarm(f"{game_id}{T10_SUFFIX}", t10_iso)
+                print(f"    T-10 alarm ({game_id}{T10_SUFFIX}): {'OK' if ok10 else 'FAILED'} -- {detail10}")
             time.sleep(REQUEST_DELAY_SECONDS)
 
         print(f"Done. scheduled={scheduled} skipped={skipped} redated={redated}")
