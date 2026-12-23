@@ -353,7 +353,7 @@ def decide(facts, ctx):
         return _review("could not identify a single matching player: " + str(facts.get("notes") or "no detail"), flags)
     for n in facts.get("notes") or []:
         if isinstance(n, str) and n.strip():
-            flags.append(n.strip()[:160])
+            flags.append(n.strip()[:400])
     if ctx.get("dfo_pos") == "G":
         return _review("goalie: handled manually", flags)
 
@@ -473,8 +473,16 @@ def decide(facts, ctx):
                 return _review("no id available for a player who has not played in the NHL", flags)
         if agg["total_gp"] > 0 and not slug:
             return _review("source lists NHL games but no Hockey-Reference id was found", flags)
-        if agg["seasons_played"] == 0 and not facts.get("no_nhl_games_confirmed"):
-            return _review("could not confirm that the player has never played in the NHL", flags)
+        if agg["seasons_played"] == 0:
+            # No completed-season NHL games. That is enough when ANY page was actually read that would show them: the
+            # agent says a profile shows none, or his Hockey-Reference page was opened, or the agent reported rows for
+            # the current season (so a stats page was read and its only NHL games are this season's).
+            rows = facts.get("nhl_seasons")
+            current_rows = any((season_start_year(r.get("season")) or 0) >= cur_start
+                               for r in (rows if isinstance(rows, list) else []) if isinstance(r, dict))
+            if not (facts.get("no_nhl_games_confirmed") or ctx.get("slug_fetched") or current_rows):
+                return _review("no NHL games before this season were found, but no profile or stats page was read "
+                               "that would show them, so it is unconfirmed that he has never played", flags)
     out["detail"] = _detail(out, name)
     return out
 

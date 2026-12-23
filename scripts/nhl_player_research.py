@@ -86,8 +86,9 @@ When a player was traded during a season, give the combined season line (team "T
 Include the current season if it appears; the program ignores it. For time on ice give toi_minutes_total if the page \
 shows total minutes, otherwise atoi as the page's average time on ice per game ("17:32"). Never calculate either one yourself.
 
-If the player has never played an NHL game, return an empty nhl_seasons list and set no_nhl_games_confirmed to true only \
-if a profile page you opened shows no NHL games. If you could not tell, leave it false.
+If the player has no NHL regular-season games before the current season (never played in the NHL, or his only NHL games \
+are in the current season), set no_nhl_games_confirmed to true when a profile page you opened shows that. Still list any \
+current-season NHL row you see. If you opened no profile page that would show his NHL games, leave it false.
 
 Draft: list every draft entry the profile shows (year, round, overall). An empty list with draft_checked true means the \
 profile you opened shows the player was not drafted. Set draft_checked to false if you could not open a profile that \
@@ -469,6 +470,8 @@ def process(store, item, agent=run_agent):
                                     "positions", "shot_side", "drafts", "nhl_seasons")} if isinstance(facts, dict) else None
     if d["status"] != "resolved":
         print(f"  needs review: {d['reason']}")
+        if isinstance(facts, dict) and facts.get("notes"):
+            print(f"  agent notes: {str(facts['notes'])[:400]}")
         if not DRY_RUN:
             store.record(item, "needs_review", d["reason"], d, d["flags"], MODEL, usage, raw, sources)
         return "needs_review"
