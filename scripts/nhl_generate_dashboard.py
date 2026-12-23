@@ -445,6 +445,58 @@ def render_attention_callout(results, unmatched, nostats):
             f".<br>Run <code>{ADD_PLAYER_CMD}</code> locally.</div>")
 
 
+def get_auto_research(conn):
+    """-> (added, stuck). added = one sentence per player the research loop (nhl_player_research.py) resolved on its own
+    yesterday or today (Eastern time). stuck = (name, reason) for queue items it looked at and could not resolve that
+    are still open, so the Needs-attention count above has a reason next to it. Empty before the table exists."""
+    with conn.cursor() as cur:
+        cur.execute("select to_regclass('public.player_auto_resolutions') is not null")
+        if not cur.fetchone()[0]:
+            return [], []
+        cur.execute("""
+            select detail from player_auto_resolutions
+            where status = 'resolved' and detail is not null
+              and (created_at at time zone 'America/New_York')::date >= (now() at time zone 'America/New_York')::date - 1
+            order by created_at""")
+        added = [r[0] for r in cur.fetchall()]
+        cur.execute("""
+            select a.player_name, a.reason
+            from (select distinct on (queue_table, queue_key) *
+                  from player_auto_resolutions order by queue_table, queue_key, created_at desc) a
+            where a.status = 'needs_review'
+              and ((a.queue_table = 'player_id_review_queue' and exists (
+                        select 1 from player_id_review_queue q where q.id::text = a.queue_key and q.status = 'open'))
+                or (a.queue_table = 'player_review_queue' and exists (
+                        select 1 from player_review_queue q where q.player_id = a.queue_key and q.status = 'open')))
+            order by a.created_at""")
+        stuck = [(r[0], r[1]) for r in cur.fetchall()]
+    return added, stuck
+
+
+def safe_auto_research(conn):
+    """This section is informational: whatever goes wrong reading it must never stop the dashboard from rendering."""
+    try:
+        return get_auto_research(conn)
+    except Exception as e:
+        conn.rollback()
+        print(f"auto-research section skipped: {type(e).__name__}: {str(e)[:120]}")
+        return [], []
+
+
+def render_auto_research_callout(added, stuck):
+    if not added and not stuck:
+        return ""
+    esc = html_lib.escape
+    parts = []
+    if added:
+        parts.append("<b>Players added automatically (yesterday and today):</b> "
+                     + "; ".join(esc(a) for a in added) + ".")
+    if stuck:
+        parts.append("<b>Auto-research could not resolve:</b> "
+                     + "; ".join(f"{esc(n)} ({esc(r or 'no reason recorded')})" for n, r in stuck) + ".")
+    return "<div class=\"attn auto\">" + "<br>".join(parts) + "</div>"
+
+
 def render_preliminary_signal_callout(rows):
     """Top-of-page flag for today's games (get_todays_games rows) whose frozen signal used preliminary data: the
     T-5 confirmed capture did not fully complete, for example because DailyFaceoff refused the request."""
@@ -738,6 +790,7 @@ table.detail th,table.detail td{padding:8px 10px;white-space:nowrap}
 .chart{display:block;width:100%;height:auto;background:#fff;border-radius:10px;margin-bottom:12px;
 box-shadow:0 1px 2px rgba(22,35,59,.06),0 4px 14px rgba(22,35,59,.05)}
 .attn{border:1px solid #e0b252;background:#fff8e6;padding:9px 14px;margin:2px 0 6px;border-radius:8px;font-size:13.5px}
+.attn.auto{border-color:#9cc3a6;background:#f1f9f3}
 .day-tip{position:fixed;display:none;z-index:10;background:#16233b;color:#fff;font-size:12px;line-height:1.5;
 padding:8px 10px;border-radius:6px;pointer-events:none;max-width:320px;box-shadow:0 2px 10px rgba(0,0,0,.3)}
 @media (max-width:480px){th,td{font-size:12.5px;padding:8px 6px}body{padding:0 10px 32px}.top h1{font-size:19px}}
@@ -1444,7 +1497,8 @@ def main():
         skater_data = get_skater_check_data(conn, [r[0] for r in todays_rows])
         goalie_data = get_goalie_data(conn, [r[0] for r in todays_rows])
         callout_html = (render_preliminary_signal_callout(todays_rows)
-                        + render_attention_callout(*get_attention_callout(conn)))
+                        + render_attention_callout(*get_attention_callout(conn))
+                        + render_auto_research_callout(*safe_auto_research(conn)))
 
         detail_season = get_detail_season(conn)
         print(f"Detail season: {detail_season}")
