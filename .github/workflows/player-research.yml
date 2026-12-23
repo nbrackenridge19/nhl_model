@@ -1,0 +1,74 @@
+name: NHL Player Research (manual run)
+
+# Runs the player research loop by hand: Actions > NHL Player Research > Run workflow.
+#   dry_run=true (default)  looks the players up and prints what it WOULD write; nothing is saved. It still calls the
+#                           Anthropic API, so it costs a few cents per player.
+#   dry_run=false           saves what passes every rule check and re-renders the dashboard.
+# The same script also runs inside live-refresh.yml (every 30 minutes) and t10-trigger.yml (once per game).
+# Needs secrets: PGHOST, PGUSER, PGPASSWORD, PGDATABASE, PGPORT, ANTHROPIC_API_KEY.
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry run (true = research and print, write nothing)'
+        required: true
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+      scope:
+        description: 'What to research: any of lineup,results,nostats (comma separated)'
+        required: true
+        default: 'lineup,results,nostats'
+        type: string
+      target_game_id:
+        description: 'Optional: only lineup players queued for this game_id'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+  actions: write   # lets the last step start dashboard.yml
+
+concurrency:
+  group: player-research
+  cancel-in-progress: false
+
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install requests psycopg2-binary
+
+      - name: Research players
+        id: research
+        env:
+          PGHOST: ${{ secrets.PGHOST }}
+          PGUSER: ${{ secrets.PGUSER }}
+          PGPASSWORD: ${{ secrets.PGPASSWORD }}
+          PGDATABASE: ${{ secrets.PGDATABASE }}
+          PGPORT: ${{ secrets.PGPORT }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          DRY_RUN: ${{ github.event.inputs.dry_run }}
+          SCOPE: ${{ github.event.inputs.scope }}
+          TARGET_GAME_ID: ${{ github.event.inputs.target_game_id }}
+        run: python scripts/nhl_player_research.py
+
+      - name: Re-render the dashboard
+        if: steps.research.outputs.changed == 'true' && github.event.inputs.dry_run != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run dashboard.yml --repo "${{ github.repository }}"
