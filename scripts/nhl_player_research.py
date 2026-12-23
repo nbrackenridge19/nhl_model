@@ -27,6 +27,9 @@ Environment
   MAX_PLAYERS        most players researched per run (default 8)
   MAX_RUNTIME_SECONDS  stop starting new players after this long (default 420)
   RESEARCH_MODEL     default claude-sonnet-5-5
+  TEST_PLAYER        "Name, TEAM" (e.g. "Justin Brazeau, EDM"), optional ", D" or ", F". Researches that one player as if
+                     he were brand new to the database and prints what would be written, next to what the database
+                     already holds for him. Always a dry run: nothing is read from or written to any queue.
 Exit code is 0 unless the database cannot be reached; a failed player never fails the run.
 """
 
@@ -48,6 +51,7 @@ MAX_PLAYERS = int(os.environ.get("MAX_PLAYERS", "8"))
 MAX_RUNTIME_SECONDS = int(os.environ.get("MAX_RUNTIME_SECONDS", "420"))
 MODEL = os.environ.get("RESEARCH_MODEL", "claude-sonnet-5-5")
 API_KEY = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+TEST_PLAYER = os.environ.get("TEST_PLAYER", "").strip()
 API_URL = "https://api.anthropic.com/v1/messages"
 MAX_TOKENS = 4000
 API_TIMEOUT = 240
@@ -497,7 +501,77 @@ def set_output(**kv):
                 f.write(f"{k}={v}\n")
 
 
+class PretendNewStore:
+    """Test mode: wraps the real store but behaves as if the player were not in the database yet, so the full
+    add-new path (rookie / veteran maths included) runs even for a player we already have. Never writes."""
+    def __init__(self, store):
+        self.store = store
+    def season_for(self, game_id):
+        return self.store.season_for(game_id)
+    def name_matches(self, name):
+        return [], []
+    def player_by_id(self, pid):
+        return None
+    def needs_stats(self, pid, season):
+        return True
+
+
+def test_item(spec):
+    parts = [p.strip() for p in spec.split(",") if p.strip()]
+    if len(parts) < 2:
+        sys.exit('TEST_PLAYER needs a name and a team, e.g. "Justin Brazeau, EDM" (optional third part: F or D).')
+    pos = parts[2].upper() if len(parts) > 2 and parts[2].upper() in ("F", "D") else None
+    return {"kind": "lineup", "queue_table": "player_id_review_queue", "key": "test", "qid": None,
+            "dfo_player_id": "TEST", "name": parts[0], "dfo_pos": pos, "team": parts[1].lower(),
+            "reason": "no match in players", "game_id": None}
+
+
+def show_database_row(store, item):
+    """What the database already holds for the test player, to compare with what the agent found."""
+    season = store.season_for(None)
+    same, _ = store.name_matches(item["name"])
+    if not same:
+        print("  Database: this name is not in players (a genuine new player).")
+        return
+    key = stats_key(item["name"])
+    for pid, disp in same:
+        print(f"  Database: {disp} is player_id {pid}")
+    prior = store.rows("select season, pos, gp, tp, toi, ppg, atoi, pv from prior_season_stats "
+                       "where player_name_normalized = %s and season = %s", (key, prior_season(season)))
+    rook = store.rows("select season, pos, draft_round from rookie_projections "
+                      "where player_name_normalized = %s and season = %s", (key, season))
+    for r in prior:
+        print(f"  Database prior_season_stats {r[0]}: pos {r[1]}, gp {r[2]}, tp {r[3]}, toi {r[4]}, ppg {r[5]}, "
+              f"atoi {r[6]}, pv {r[7]}")
+    for r in rook:
+        print(f"  Database rookie_projections {r[0]}: pos {r[1]}, draft round {r[2]}")
+    if not prior and not rook:
+        print("  Database: no prior-season or rookie row for him this season.")
+
+
+def main_test(agent=run_agent):
+    print(f"NHL player research TEST -- {TEST_PLAYER!r} -- always a dry run -- model {MODEL} -- key "
+          f"{'set' if API_KEY else 'NOT set'}")
+    if not API_KEY:
+        print("ANTHROPIC_API_KEY is not set -- nothing researched.")
+        return
+    global DRY_RUN
+    DRY_RUN = True
+    item = test_item(TEST_PLAYER)
+    conn = connect()
+    try:
+        store = PgStore(conn)
+        show_database_row(store, item)
+        print("  (Researching as if he were new; this is what the loop would write for a player we did not have.)")
+        outcome = process(PretendNewStore(store), item, agent)
+        print(f"\nDone. {outcome}")
+    finally:
+        conn.close()
+
+
 def main(agent=run_agent):
+    if TEST_PLAYER:
+        return main_test(agent)
     t0 = time.time()
     print(f"NHL player research -- DRY_RUN={DRY_RUN} -- SCOPE={','.join(sorted(SCOPE))} -- "
           f"TARGET_GAME_ID={TARGET_GAME_ID or '-'} -- model {MODEL} -- key {'set' if API_KEY else 'NOT set'}")
