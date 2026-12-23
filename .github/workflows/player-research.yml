@@ -4,6 +4,8 @@ name: NHL Player Research (manual run)
 #   dry_run=true (default)  looks the players up and prints what it WOULD write; nothing is saved. It still calls the
 #                           Anthropic API, so it costs a few cents per player.
 #   dry_run=false           saves what passes every rule check and re-renders the dashboard.
+#   test_player             e.g.  Justin Brazeau, EDM   researches that one player as if new and prints the result next
+#                           to what the database holds. Always a dry run, whatever dry_run says.
 # The same script also runs inside live-refresh.yml (every 30 minutes) and t10-trigger.yml (once per game).
 # Needs secrets: PGHOST, PGUSER, PGPASSWORD, PGDATABASE, PGPORT, ANTHROPIC_API_KEY.
 
@@ -25,6 +27,11 @@ on:
         type: string
       target_game_id:
         description: 'Optional: only lineup players queued for this game_id'
+        required: false
+        default: ''
+        type: string
+      test_player:
+        description: 'Optional TEST: research one player by name, e.g.  Justin Brazeau, EDM  (add ", D" for a defenseman). Always a dry run; ignores the queue.'
         required: false
         default: ''
         type: string
@@ -65,6 +72,7 @@ jobs:
           DRY_RUN: ${{ github.event.inputs.dry_run }}
           SCOPE: ${{ github.event.inputs.scope }}
           TARGET_GAME_ID: ${{ github.event.inputs.target_game_id }}
+          TEST_PLAYER: ${{ github.event.inputs.test_player }}
         run: python scripts/nhl_player_research.py
 
       - name: Re-render the dashboard

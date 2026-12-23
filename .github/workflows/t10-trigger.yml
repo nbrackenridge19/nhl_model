@@ -81,6 +81,23 @@ jobs:
           TARGET_GAME_ID: ${{ steps.params.outputs.game_id }}
         run: python scripts/nhl_lineup_goalie_ingest.py
 
+      - name: Research players still unresolved for this game (same-day call-ups)
+        continue-on-error: true
+        timeout-minutes: 4
+        env:
+          PGHOST: ${{ secrets.PGHOST }}
+          PGUSER: ${{ secrets.PGUSER }}
+          PGPASSWORD: ${{ secrets.PGPASSWORD }}
+          PGDATABASE: ${{ secrets.PGDATABASE }}
+          PGPORT: ${{ secrets.PGPORT }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          DRY_RUN: ${{ steps.params.outputs.dry_run }}
+          SCOPE: lineup
+          TARGET_GAME_ID: ${{ steps.params.outputs.game_id }}
+          MAX_PLAYERS: '3'
+          MAX_RUNTIME_SECONDS: '120'
+        run: python scripts/nhl_player_research.py
+
       - name: Send provisional bet alert
         env:
           PGHOST: ${{ secrets.PGHOST }}
