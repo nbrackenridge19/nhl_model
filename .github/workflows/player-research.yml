@@ -6,6 +6,8 @@ name: NHL Player Research (manual run)
 #   dry_run=false           saves what passes every rule check and re-renders the dashboard.
 #   test_player             e.g.  Justin Brazeau, EDM   researches that one player as if new and prints the result next
 #                           to what the database holds. Always a dry run, whatever dry_run says.
+#   use_nhl_api             true (default): NHL.com's own player data answers first, with no model call and no cost; the
+#                           web agent only handles what that cannot settle. false: always the web agent (for comparing).
 # The same script also runs inside live-refresh.yml (every 30 minutes) and t10-trigger.yml (once per game).
 # Needs secrets: PGHOST, PGUSER, PGPASSWORD, PGDATABASE, PGPORT, ANTHROPIC_API_KEY.
 
@@ -30,6 +32,14 @@ on:
         required: false
         default: ''
         type: string
+      use_nhl_api:
+        description: 'Use the NHL.com data layer before the web agent (false = always use the web agent, to compare)'
+        required: false
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
       test_player:
         description: 'Optional TEST: research one player by name, e.g.  Justin Brazeau, EDM  (add ", D" for a defenseman). Always a dry run; ignores the queue.'
         required: false
@@ -73,6 +83,7 @@ jobs:
           SCOPE: ${{ github.event.inputs.scope }}
           TARGET_GAME_ID: ${{ github.event.inputs.target_game_id }}
           TEST_PLAYER: ${{ github.event.inputs.test_player }}
+          USE_NHL_API: ${{ github.event.inputs.use_nhl_api }}
         run: python scripts/nhl_player_research.py
 
       - name: Re-render the dashboard
