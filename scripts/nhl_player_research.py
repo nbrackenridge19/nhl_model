@@ -5,6 +5,10 @@ For every open item that needs a human to look a player up, it asks a web-resear
 web search and web fetch tools) for FACTS about that player, applies the model's rules to those facts in code
 (nhl_player_rules.py), and either writes the result or leaves the item in the manual queue with a reason.
 
+Two layers answer each item. Layer 1 (nhl_player_api.py) reads NHL.com's public player data and confirms the
+Hockey-Reference id by fetching that page: no model call, no cost. Layer 2, the web agent, handles anything layer 1
+cannot settle with certainty. Both produce the same "facts", so the same rules apply to either.
+
 Three kinds of work (SCOPE, default all):
   lineup   player_id_review_queue rows from DailyFaceoff skaters: 'no match in players', 'ambiguous', 'team mismatch'.
            Outcome: LINK to a player already in the database (name variant, trade) or ADD a new player with
@@ -27,6 +31,7 @@ Environment
   MAX_PLAYERS        most players researched per run (default 8)
   MAX_RUNTIME_SECONDS  stop starting new players after this long (default 420)
   RESEARCH_MODEL     default claude-sonnet-5-5
+  USE_NHL_API        default true. false skips layer 1 and always uses the web agent (for comparing the two).
   TEST_PLAYER        "Name, TEAM" (e.g. "Justin Brazeau, EDM"), optional ", D" or ", F". Researches that one player as if
                      he were brand new to the database and prints what would be written, next to what the database
                      already holds for him. Always a dry run: nothing is read from or written to any queue.
@@ -42,6 +47,7 @@ from datetime import datetime, timedelta, timezone
 
 import requests
 
+import nhl_player_api
 from nhl_player_rules import (HR_URL_RE, SLUG_RE, decide, normalize_name, prior_season, stats_key)
 
 DRY_RUN = os.environ.get("DRY_RUN", "true").strip().lower() != "false"
@@ -52,6 +58,7 @@ MAX_RUNTIME_SECONDS = int(os.environ.get("MAX_RUNTIME_SECONDS", "420"))
 MODEL = os.environ.get("RESEARCH_MODEL", "claude-sonnet-5-5")
 API_KEY = os.environ.get("ANTHROPIC_API_KEY", "").strip()
 TEST_PLAYER = os.environ.get("TEST_PLAYER", "").strip()
+USE_API = os.environ.get("USE_NHL_API", "true").strip().lower() != "false"
 API_URL = "https://api.anthropic.com/v1/messages"
 MAX_TOKENS = 4000
 API_TIMEOUT = 240
@@ -60,8 +67,9 @@ MAX_REVIEWS = 2           # needs_review outcomes per item before it is left for
 REVIEW_COOLDOWN_H = 24    # wait this long before researching a needs_review item again
 ERROR_COOLDOWN_MIN = 15
 
-SEARCH_TOOL = {"type": "web_search_20250305", "name": "web_search", "max_uses": 6}
-FETCH_TOOL = {"type": "web_fetch_20250910", "name": "web_fetch", "max_uses": 6, "max_content_tokens": 40000}
+# Cost trim (2026-12-23): most of the agent's spend is page text it reads and re-reads, so fewer and shorter fetches.
+SEARCH_TOOL = {"type": "web_search_20250305", "name": "web_search", "max_uses": 4}
+FETCH_TOOL = {"type": "web_fetch_20250910", "name": "web_fetch", "max_uses": 4, "max_content_tokens": 25000}
 
 SYSTEM_PROMPT = """You research ONE NHL skater and report FACTS about him as JSON. You do not decide anything about the \
 model that will use your answer; a program applies the rules to the facts you report.
@@ -438,18 +446,31 @@ def eligible(item, attempts, now):
     return True
 
 
-def process(store, item, agent=run_agent):
-    """Research one item. -> 'resolved' | 'needs_review' | 'error' | 'already_resolved'."""
+def process(store, item, agent=run_agent, api=None):
+    """Research one item. -> 'resolved' | 'needs_review' | 'error' | 'already_resolved'.
+    Layer 1 (NHL.com data, no model) answers first when it can; otherwise the web agent does."""
     season = store.season_for(item.get("game_id"))
     same, hints = store.name_matches(item["name"])
     print(f"\n[{item['kind']}] {item['name']} ({(item.get('team') or '?').upper()}) -- {item.get('reason')}")
-    res = agent(item, season, hints)
+    if api is None and USE_API:
+        api = nhl_player_api.research_via_api
+    res = None
+    if api is not None:
+        try:
+            res = api(item, season)
+        except Exception as e:  # layer 1 must never stop the agent layer from trying
+            print(f"  NHL.com layer failed ({type(e).__name__}); using the web agent")
+            res = None
+    if res is None:
+        res = agent(item, season, hints)
+    used_model = res.get("model") or MODEL
+    print(f"  layer: {'NHL.com data (no model call)' if res.get('model') == 'nhl-api' else 'web agent'}")
     usage = res.get("usage")
     sources = sorted(res.get("seen_urls") or [])[:20]
     if res.get("error"):
         print(f"  error: {res['error']}")
         if not DRY_RUN:
-            store.record(item, "error", res["error"], None, [], MODEL, usage, res.get("text"), sources)
+            store.record(item, "error", res["error"], None, [], used_model, usage, res.get("text"), sources)
         return "error"
     facts = res["facts"]
     slug = (facts.get("hr_player_id") or "").strip().lower() if isinstance(facts, dict) else ""
@@ -473,13 +494,13 @@ def process(store, item, agent=run_agent):
         if isinstance(facts, dict) and facts.get("notes"):
             print(f"  agent notes: {str(facts['notes'])[:400]}")
         if not DRY_RUN:
-            store.record(item, "needs_review", d["reason"], d, d["flags"], MODEL, usage, raw, sources)
+            store.record(item, "needs_review", d["reason"], d, d["flags"], used_model, usage, raw, sources)
         return "needs_review"
     print(f"  resolved: {d['detail']}  [{d['action']}, id {d['player_id']}]"
           + (f"  flags: {d['flags']}" if d["flags"] else ""))
     if DRY_RUN:
         return "resolved"
-    outcome = store.apply(item, d, season, MODEL, usage, raw, sources)
+    outcome = store.apply(item, d, season, used_model, usage, raw, sources)
     if outcome == "already_resolved":
         print("  someone else resolved this item first; nothing written")
         return "already_resolved"
@@ -553,7 +574,7 @@ def show_database_row(store, item):
 
 
 def main_test(agent=run_agent):
-    print(f"NHL player research TEST -- {TEST_PLAYER!r} -- always a dry run -- model {MODEL} -- key "
+    print(f"NHL player research TEST -- {TEST_PLAYER!r} -- always a dry run -- NHL.com layer {'on' if USE_API else 'off'} -- model {MODEL} -- key "
           f"{'set' if API_KEY else 'NOT set'}")
     if not API_KEY:
         print("ANTHROPIC_API_KEY is not set -- nothing researched.")
@@ -577,7 +598,7 @@ def main(agent=run_agent):
         return main_test(agent)
     t0 = time.time()
     print(f"NHL player research -- DRY_RUN={DRY_RUN} -- SCOPE={','.join(sorted(SCOPE))} -- "
-          f"TARGET_GAME_ID={TARGET_GAME_ID or '-'} -- model {MODEL} -- key {'set' if API_KEY else 'NOT set'}")
+          f"TARGET_GAME_ID={TARGET_GAME_ID or '-'} -- NHL.com layer {'on' if USE_API else 'off'} -- model {MODEL} -- key {'set' if API_KEY else 'NOT set'}")
     if not API_KEY:
         # Checked before touching the database: without a key nothing can be researched, and the no-stats listing is
         # the one query here that is not free.
