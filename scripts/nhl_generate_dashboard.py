@@ -227,6 +227,73 @@ def get_todays_moneylines(conn, game_ids):
     return out
 
 
+def get_todays_price_inputs(conn, game_ids):
+    """{(game_id, team): inputs for the price ladder} from the frozen signal."""
+    out = {}
+    if not game_ids:
+        return out
+    with conn.cursor() as cur:
+        cur.execute("select game_id, team_code, moneyline, model_pct, mlpct, lambda, edge_threshold, "
+                    "kelly_fraction, team_game_num, vig_flag from bet_signals "
+                    "where game_id = any(%s) and moneyline is not null", (list(game_ids),))
+        for gid, team, ml, mpct, mlpct, lam, thr, kfrac, game_num, vig_flag in cur.fetchall():
+            out[(gid, team)] = {"ml": int(ml), "mpct": float(mpct), "mlpct": float(mlpct), "lam": float(lam),
+                                "thr": float(thr), "kfrac": float(kfrac), "game_num": int(game_num),
+                                "vig_flag": vig_flag}
+    return out
+
+
+def get_odds_ladder(conn):
+    """Every distinct DraftKings moneyline scraped so far, ordered worst price to best for the bettor."""
+    with conn.cursor() as cur:
+        cur.execute("select distinct moneyline from odds where sportsbook = 'DraftKings' "
+                    "and moneyline is not null")
+        prices = {int(r[0]) for r in cur.fetchall()}
+    if -100 in prices:  # -100 and +100 are the same price
+        prices = (prices - {-100}) | {100}
+    return sorted(prices, key=implied_from_ml, reverse=True)
+
+
+def implied_from_ml(ml):
+    return -ml / (-ml + 100.0) if ml < 0 else 100.0 / (ml + 100.0)
+
+
+def neighbor_prices(ml, ladder):
+    """(one step worse, one step better) than ml on the ladder; None where the ladder ends."""
+    here = implied_from_ml(ml)
+    worse = [x for x in ladder if implied_from_ml(x) > here + 1e-9]
+    better = [x for x in ladder if implied_from_ml(x) < here - 1e-9]
+    return (worse[-1] if worse else None), (better[0] if better else None)
+
+
+def price_ladder_html(q, ladder, bankroll):
+    """The $ Amount cell for a team with model % above market %: the stake one price step worse, at the scraped
+    line, and one step better, plus the worst line that still clears the edge threshold. Same rule as the freeze:
+    more than 10 team games, kf >= edge threshold, vig not invalid; stake = kelly fraction x kf x lambda."""
+    from nhl_bet_alert import min_acceptable_moneyline
+    from nhl_pregame_signal import kf_from_model_and_ml
+    eligible = q["game_num"] > 10 and q["vig_flag"] != "invalid"
+    worse, better = neighbor_prices(q["ml"], ladder)
+    lines = []
+    for price, is_scraped in ((worse, False), (q["ml"], True), (better, False)):
+        if price is None:
+            continue
+        kf = kf_from_model_and_ml(q["mpct"], price)
+        if eligible and kf >= q["thr"]:
+            frac = q["kfrac"] * kf * q["lam"]
+            amount = f"${frac * bankroll:,.0f}" if bankroll is not None else f"{frac:.2%}"
+        else:
+            amount = "no"
+        label = f"+{price}" if price > 0 else str(price)
+        weight = "font-weight:700;" if is_scraped else "color:var(--muted);"
+        lines.append(f"<div class=\"rung\" style=\"{weight}\"><span>{label}</span><span>{amount}</span></div>")
+    floor = min_acceptable_moneyline(q["mpct"], q["thr"]) if eligible else None
+    if floor is not None:
+        floor_label = f"+{floor}" if floor > 0 else str(floor)
+        lines.append(f"<div class=\"tag\">bet at {floor_label} or better</div>")
+    return "".join(lines)
+
+
 def get_todays_schedule_and_preview(conn, rows):
     """Game start times plus a PREVIEW of the signal for games with no frozen bet_signals row yet.
 
@@ -296,7 +363,9 @@ def get_todays_schedule_and_preview(conn, rows):
                 continue
             for sr in sig_rows:
                 preview[(game_id, sr[1])] = {"fire": bool(sr[15]), "stake": float(sr[17]), "mpct": float(sr[9]),
-                                             "mlpct": float(sr[10]), "model_ok": True, "ml": int(ml[sr[1]][0])}
+                                             "mlpct": float(sr[10]), "model_ok": True, "ml": int(ml[sr[1]][0]),
+                                             "lam": float(sr[12]), "thr": float(sr[13]), "game_num": int(sr[14]),
+                                             "kfrac": float(sr[16]), "vig_flag": sr[7]}
         except Exception as e:  # noqa: BLE001
             conn.rollback()
             print(f"  preview {away} @ {home}: skipped ({e})")
@@ -759,6 +828,7 @@ table.today tr.game-end td{border-bottom:3px solid var(--line-soft)}
 table.today tr.team-top td.matchup{border-bottom:3px solid var(--line-soft)}
 table.today tr.bet td:not(.matchup){background:var(--bet)}
 table.today tr:last-child>td{border-bottom:0}
+.rung{display:flex;justify-content:space-between;gap:10px;min-width:92px;font-size:12.5px;white-space:nowrap}
 .row-grid{display:grid;gap:4px 10px;align-items:center;padding:10px 14px;font-size:13px;min-width:820px}
 .row-grid>div{white-space:nowrap}
 .group-head,.col-head{background:var(--navy);color:var(--navy-ink);font-weight:600;font-size:11.5px}
@@ -1092,7 +1162,7 @@ def render_wallet_chart_svg(bank_days, ll_delta_series, start_bank, season_start
 
 
 def render_todays_games(rows, skater_data=None, goalie_data=None, bankroll=None, start_times=None,
-                        preview=None, odds_asof=None, moneylines=None):
+                        preview=None, odds_asof=None, moneylines=None, price_inputs=None, ladder=None):
     if not rows:
         return "<p class=\"meta\">No games scheduled today.</p>"
     snaps, queue = skater_data if skater_data else ({}, {})
@@ -1121,6 +1191,11 @@ def render_todays_games(rows, skater_data=None, goalie_data=None, bankroll=None,
         top_note += ("<p class=\"meta\">Rows tagged <b>prelim</b> use the current DraftKings line and the lineups/"
                      "goalies captured so far, and refresh with each page update; the frozen signal replaces "
                      f"them at T-5.{asof}</p>")
+    price_inputs, ladder = price_inputs or {}, ladder or []
+    if ladder:
+        top_note += ("<p class=\"meta\">A <b>bold</b> team has model % above market %. For those, $ Amount shows "
+                     "the stake one price step worse, at the scraped line (bold), and one step better; steps are "
+                     "the DraftKings lines scraped so far.</p>")
     html = ""
     for (game_id, home, away, h_fire, h_stake, h_mpct, h_mlpct, h_snap,
          a_fire, a_stake, a_mpct, a_mlpct, a_snap) in rows:
@@ -1180,9 +1255,15 @@ def render_todays_games(rows, skater_data=None, goalie_data=None, bankroll=None,
             # stake is a FRACTION of bankroll (bet_signals.stake_fraction) -> dollars off the in-year bank
             stake_str = (f"${float(stake) * bankroll:,.0f}"
                          if fire and stake is not None and bankroll is not None else "-")
+            team_html = team.upper()
+            if mpct is not None and mpct > mlpct:
+                team_html = f"<b>{team_html}</b>"
+                q = pv if is_prelim else price_inputs.get((game_id, team))
+                if q and ladder:
+                    stake_str = price_ladder_html(q, ladder, bankroll)
             html += (
                 f"<tr class=\"{row_cls}\">{lead_td}"
-                f"<td>{team.upper()} {'(H)' if is_home else '(A)'} "
+                f"<td>{team_html} {'(H)' if is_home else '(A)'} "
                 f"<span class=\"tag\">({snap_tag})</span></td>"
                 f"<td>{bet_html}</td>"
                 f"<td>{stake_str}</td>"
@@ -1394,7 +1475,7 @@ def build_season_parts(season, instances, bank, season_start, season_end, wallet
 def render_html(bankroll, todays_rows, season_options, default_season, default_parts, season_summaries,
                 wallet_returns, total_summary, skater_data=None, callout_html="", goalie_data=None,
                 yesterday_html="", yesterday_short="", start_times=None, preview=None, odds_asof=None,
-                moneylines=None):
+                moneylines=None, price_inputs=None, ladder=None):
     # Past seasons: one row per configured season plus a Total row. Total LogLoss is pooled over every instance
     # (total_summary), not an average of the per-season averages, so a short season does not count as much as a
     # full one. Total wallet return % = total dollar wallet return / total starting bankroll across seasons.
@@ -1446,7 +1527,7 @@ def render_html(bankroll, todays_rows, season_options, default_season, default_p
         f"<nav class=\"tabbar\"><div class=\"tabs\" role=\"tablist\">{tabs_html}</div>{picker_html}</nav>"
         "<section class=\"panel active\" id=\"panel-today\" role=\"tabpanel\">"
         "<h2>Today's games</h2>"
-        f"{render_todays_games(todays_rows, skater_data, goalie_data, bankroll, start_times, preview, odds_asof, moneylines)}"
+        f"{render_todays_games(todays_rows, skater_data, goalie_data, bankroll, start_times, preview, odds_asof, moneylines, price_inputs, ladder)}"
         "</section>"
         "<section class=\"panel\" id=\"panel-yesterday\" role=\"tabpanel\">"
         f"<h2>{yesterday_h2}</h2>{yesterday_html}</section>"
@@ -1494,6 +1575,8 @@ def main():
         _far = datetime.max.replace(tzinfo=timezone.utc)
         todays_rows = sorted(todays_rows, key=lambda r: (start_times.get(r[0], _far), r[0]))
         moneylines = get_todays_moneylines(conn, [r[0] for r in todays_rows])
+        price_inputs = get_todays_price_inputs(conn, [r[0] for r in todays_rows])
+        ladder = get_odds_ladder(conn)
         skater_data = get_skater_check_data(conn, [r[0] for r in todays_rows])
         goalie_data = get_goalie_data(conn, [r[0] for r in todays_rows])
         callout_html = (render_preliminary_signal_callout(todays_rows)
@@ -1554,7 +1637,8 @@ def main():
 
     html = render_html(bankroll, todays_rows, season_options, default_season, default_parts, season_summaries,
                        wallet_returns, total_summary, skater_data, callout_html, goalie_data, yesterday_html,
-                       yesterday_short, start_times, preview, odds_asof, moneylines)
+                       yesterday_short, start_times, preview, odds_asof, moneylines,
+                       price_inputs, ladder)
     write_if_changed(OUTPUT_PATH, html)
     print(f"Dashboard written to {OUTPUT_PATH}")
 
