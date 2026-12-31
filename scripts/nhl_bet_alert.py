@@ -17,6 +17,13 @@ STAGE=t5  (last step of t5-trigger.yml, right after the frozen signal is written
       - t5_cancel  a T-10 alert was sent and the frozen signal is no longer a bet
     A bet that is unchanged between T-10 and T-5 produces no second message.
 
+BETTER-LINE ALERTS (only one book is scraped, but bets can be placed at several)
+      - t10_price / t5_price  not a bet at the DraftKings line, model % above market %, and a bet one price step
+                              better (the same steps the dashboard shows). t5_price also follows up a t10_price
+                              alert if the goalie or line changed.
+      - t5_price_cancel       a t10_price alert was sent and it no longer qualifies one step better
+      A t10_price alert whose frozen signal is a bet at DraftKings sends t5_update.
+
 IDEMPOTENCY
 --------------------------------------------------------------------------
 bet_alerts has a unique key (game_id, team_code, stage). Before sending, the script claims that row
@@ -64,6 +71,9 @@ def clean_game_id(raw):
     return raw[: -len(T10_SUFFIX)] if raw.endswith(T10_SUFFIX) else raw
 
 
+PRICE_KINDS = ("t10_price", "t5_price")
+
+
 # --------------------------- formatting + math (pure) ---------------------------
 
 def fmt_ml(ml):
@@ -99,6 +109,34 @@ def min_acceptable_moneyline(model_pct, edge_threshold):
 def implied_prob(ml):
     ml = float(ml)
     return -ml / (-ml + 100.0) if ml < 0 else 100.0 / (ml + 100.0)
+
+
+def price_option(sig, ladder):
+    """None unless this side is NOT a bet at the scraped line, has model % above market %, and IS a bet one price
+    step better. Otherwise the two prices and stakes to quote: at the worst qualifying line ('floor') and at the
+    next step ('next'). Same rule as the freeze: more than 10 team games, vig not invalid, kf >= edge threshold."""
+    import nhl_generate_dashboard as dash  # one definition of the price steps, shared with the dashboard
+    if sig["bets_fire"] or sig["moneyline"] is None:
+        return None
+    model, thr = float(sig["model_pct"]), float(sig["edge_threshold"])
+    if model <= float(sig["mlpct"]) or int(sig["team_game_num"]) <= 10 or sig["vig_flag"] == "invalid":
+        return None
+    _worse, better = dash.neighbor_prices(int(sig["moneyline"]), ladder)
+    if better is None:
+        return None
+    floor = min_acceptable_moneyline(model, thr)
+    if floor is None or ps.kf_from_model_and_ml(model, better) < thr:
+        return None
+
+    def stake(ml):
+        return float(sig["kelly_fraction"]) * ps.kf_from_model_and_ml(model, ml) * float(sig["lambda"])
+
+    return {"floor": floor, "floor_stake": stake(floor), "next": better, "next_stake": stake(better)}
+
+
+def as_price_bet(sig, option):
+    """The row recorded for a better-line alert: the DraftKings line, with the stake at the next step."""
+    return dict(sig, price_option=option, stake_fraction=option["next_stake"])
 
 
 def goalie_label(status):
@@ -137,6 +175,11 @@ def build_warnings(goalies, checks, now):
     return warn
 
 
+def stake_text(fraction, ctx):
+    """'$131' off the in-year bank, or a percent of bank if the bank could not be read."""
+    return f"${fraction * ctx['bankroll']:,.0f}" if ctx.get("bankroll") else f"{fraction:.2%} of bank"
+
+
 def format_message(kind, bet, ctx, now):
     """bet: dict of the team's signal values. ctx: {home, away, start, bankroll, goalies, checks, change_note}.
     Returns Telegram HTML text."""
@@ -144,6 +187,9 @@ def format_message(kind, bet, ctx, now):
     esc = html.escape
     where = f"vs {opp.upper()}" if bet["home"] else f"at {opp.upper()}"
     head = {
+        "t10_price": "BET AT A BETTER LINE ONLY (provisional)",
+        "t5_price": "BET AT A BETTER LINE ONLY (final signal)",
+        "t5_price_cancel": "BETTER-LINE BET CANCELLED (final signal)",
         "t10": "BET (provisional)",
         "t5_late": "BET (final signal, no earlier alert)",
         "t5_update": "BET UPDATED (final signal)",
@@ -152,12 +198,25 @@ def format_message(kind, bet, ctx, now):
     start_txt = fmt_clock_et(ctx["start"]) if ctx.get("start") else "time unknown"
     mins = int((ctx["start"] - now).total_seconds() // 60) if ctx.get("start") else None
     when = f"puck drop {start_txt}" + (f", in about {mins} min" if mins is not None and mins >= 0 else "")
-    lines = [f"<b>{head}: {team.upper()} ML {fmt_ml(bet['moneyline'])}</b>", f"{where} - {when}"]
+    option = bet.get("price_option")
+    price_text = f"{fmt_ml(option['floor'])} or better" if kind in PRICE_KINDS else fmt_ml(bet["moneyline"])
+    lines = [f"<b>{head}: {team.upper()} ML {price_text}</b>", f"{where} - {when}"]
 
     model, mkt = float(bet["model_pct"]), float(bet["mlpct"])
-    if kind == "t5_cancel":
-        lines.append(f"No longer a bet. Model {model:.1%} vs market {mkt:.1%} "
+    if kind in ("t5_cancel", "t5_price_cancel"):
+        gone = "No longer a bet" if kind == "t5_cancel" else "No longer a bet one step better"
+        lines.append(f"{gone}. Model {model:.1%} vs market {mkt:.1%} "
                      f"({(model - mkt) * 100:+.1f} pts).")
+        if option:  # still worth taking elsewhere
+            lines.append(f"Still a bet at {fmt_ml(option['floor'])} or better: stake "
+                         f"{stake_text(option['floor_stake'], ctx)} at {fmt_ml(option['floor'])}")
+    elif kind in PRICE_KINDS:
+        lines.append(f"Not a bet at DraftKings {fmt_ml(bet['moneyline'])}")
+        at = [f"{stake_text(option['floor_stake'], ctx)} at {fmt_ml(option['floor'])}"]
+        if option["next"] != option["floor"]:
+            at.append(f"{stake_text(option['next_stake'], ctx)} at {fmt_ml(option['next'])}")
+        lines.append("Stake " + ", ".join(at))
+        lines.append(f"Model {model:.1%} vs market {mkt:.1%} ({(model - mkt) * 100:+.1f} pts)")
     else:
         stake = float(bet["stake_fraction"])
         if ctx.get("bankroll"):
@@ -180,7 +239,7 @@ def format_message(kind, bet, ctx, now):
     warn = build_warnings(ctx["goalies"], ctx["checks"], now)
     if warn:
         lines.append("<b>Check:</b> " + esc("; ".join(warn)))
-    if kind == "t10":
+    if kind in ("t10", "t10_price"):
         lines.append("Final signal freezes at T-5; you only hear again if it changes.")
     return "\n".join(lines)
 
@@ -221,7 +280,8 @@ def game_info(conn, game_id):
 
 def frozen_signals(conn, game_id):
     cols = ["team_code", "opp_team_code", "home", "moneyline", "model_pct", "mlpct", "kf", "edge_threshold",
-            "stake_fraction", "bets_fire", "snapshot_type_used"]
+            "stake_fraction", "bets_fire", "snapshot_type_used", "lambda", "kelly_fraction", "team_game_num",
+            "vig_flag"]
     with conn.cursor() as cur:
         cur.execute(f"select {', '.join(cols)} from bet_signals where game_id = %s", (game_id,))
         return {r[0]: dict(zip(cols, r)) for r in cur.fetchall()}
@@ -275,6 +335,17 @@ def current_bankroll(conn, season):
         conn.rollback()
         print(f"  bankroll unavailable ({e}) -- stake shown as a percent of bank")
         return None
+
+
+def odds_ladder(conn):
+    """Price steps for better-line alerts. Best-effort: if they cannot be read, the normal alerts still go out."""
+    try:
+        import nhl_generate_dashboard as dash
+        return dash.get_odds_ladder(conn)
+    except Exception as e:  # noqa: BLE001
+        conn.rollback()
+        print(f"::warning title=Better-line alerts skipped::could not read the price steps: {e}")
+        return []
 
 
 def build_context(conn, game_id, info, bankroll):
@@ -373,13 +444,18 @@ def run_t10(conn, game_id, now):
     for b in bets:
         print(f"  {b['team_code']}: model={float(b['model_pct']):.4f} market={float(b['mlpct']):.4f} "
               f"kf={float(b['kf']):.4f} threshold={float(b['edge_threshold']):.4f} bets_fire={b['bets_fire']}")
-    firing = [b for b in bets if b["bets_fire"]]
-    if not firing:
-        print(f"{game_id}: no bet at T-10 -- no alert")
+    to_send = [(b, "t10") for b in bets if b["bets_fire"]]
+    ladder = odds_ladder(conn)
+    for b in bets:
+        option = price_option(b, ladder) if ladder else None
+        if option:
+            to_send.append((as_price_bet(b, option), "t10_price"))
+    if not to_send:
+        print(f"{game_id}: no bet at T-10, at the line or one step better -- no alert")
         return
     ctx = build_context(conn, game_id, info, current_bankroll(conn, info["season"]))
-    for b in firing:
-        deliver(conn, game_id, b, "t10", ctx, now)
+    for b, kind in to_send:
+        deliver(conn, game_id, b, kind, ctx, now)
 
 
 def changes_since_alert(sig, alert, ctx):
@@ -411,29 +487,52 @@ def run_t5(conn, game_id, now):
         print(f"{game_id}: no frozen signal yet -- nothing to follow up on")
         return
     alerts = existing_alerts(conn, game_id)
+    ladder = odds_ladder(conn)
     ctx = None
-    for team, sig in sigs.items():
-        had_t10 = (team, "t10") in alerts
-        kind, note = None, None
-        if sig["bets_fire"] and not had_t10 and (team, "t5_late") not in alerts:
-            kind = "t5_late"
-        elif sig["bets_fire"] and had_t10 and (team, "t5_update") not in alerts:
-            if ctx is None:
-                ctx = build_context(conn, game_id, info, current_bankroll(conn, info["season"]))
-            notes = changes_since_alert(sig, alerts[(team, "t10")], ctx)
-            if notes:
-                kind, note = "t5_update", "; ".join(notes)
-        elif not sig["bets_fire"] and had_t10 and (team, "t5_cancel") not in alerts:
-            kind = "t5_cancel"
-        if kind is None:
-            print(f"  {team}: no follow-up needed (bets_fire={sig['bets_fire']}, t10_alert={had_t10})")
-            continue
+
+    def context():
+        nonlocal ctx
         if ctx is None:
             ctx = build_context(conn, game_id, info, current_bankroll(conn, info["season"]))
-        if kind == "t5_cancel":
-            old = alerts[(team, "t10")]
-            note = "; ".join(changes_since_alert(sig, old, ctx)) or "no single change; the edge fell below the threshold"
-        deliver(conn, game_id, sig, kind, dict(ctx, change_note=note), now)
+        return ctx
+
+    for team, sig in sigs.items():
+        had_t10 = (team, "t10") in alerts
+        had_price = not had_t10 and (team, "t10_price") in alerts
+        option = price_option(sig, ladder) if ladder else None
+        bet, kind, note = sig, None, None
+        if sig["bets_fire"]:
+            if had_t10:
+                notes = changes_since_alert(sig, alerts[(team, "t10")], context())
+                if notes:
+                    kind, note = "t5_update", "; ".join(notes)
+            elif had_price:
+                notes = changes_since_alert(sig, alerts[(team, "t10_price")], context())
+                kind, note = "t5_update", "; ".join(["now a bet at DraftKings"] + notes)
+            else:
+                kind = "t5_late"
+        elif had_t10:
+            kind = "t5_cancel"
+            bet = dict(sig, price_option=option) if option else sig
+            note = ("; ".join(changes_since_alert(sig, alerts[(team, "t10")], context()))
+                    or "no single change; the edge fell below the threshold")
+        elif option:
+            bet = as_price_bet(sig, option)
+            if had_price:
+                notes = changes_since_alert(sig, alerts[(team, "t10_price")], context())
+                if notes:
+                    kind, note = "t5_price", "; ".join(notes)
+            else:
+                kind = "t5_price"
+        elif had_price:
+            kind = "t5_price_cancel"
+            note = ("; ".join(changes_since_alert(sig, alerts[(team, "t10_price")], context()))
+                    or "no single change; the edge fell below the threshold")
+        if kind is None or (team, kind) in alerts:
+            print(f"  {team}: no follow-up needed (bets_fire={sig['bets_fire']}, t10_alert={had_t10}, "
+                  f"t10_price_alert={had_price})")
+            continue
+        deliver(conn, game_id, bet, kind, dict(context(), change_note=note), now)
 
 
 def main():
