@@ -72,6 +72,9 @@ def clean_game_id(raw):
 
 
 PRICE_KINDS = ("t10_price", "t5_price")
+# Buying fee on Kalshi / Polymarket US is rate x price x (1 - price) per $1 contract. Kalshi's rate is 0.07 and
+# Polymarket US's 0.0695 (checked 2027-01-02); the higher one is used. Resting limit orders can cost less.
+EXCHANGE_FEE_RATE = 0.07
 
 
 # --------------------------- formatting + math (pure) ---------------------------
@@ -79,6 +82,28 @@ PRICE_KINDS = ("t10_price", "t5_price")
 def fmt_ml(ml):
     ml = int(round(float(ml)))
     return f"+{ml}" if ml > 0 else str(ml)
+
+
+def fmt_price(ml):
+    """A moneyline with its implied probability: '+114 (46.7%)'."""
+    return f"{fmt_ml(ml)} ({implied_prob(ml):.1%})"
+
+
+def fmt_floor(ml):
+    """The worst qualifying line, both ways round: '+115 or better (46.5% or lower)'."""
+    return f"{fmt_ml(ml)} or better ({implied_prob(ml):.1%} or lower)"
+
+
+def exchange_max_cents(ml):
+    """Highest whole-cent price on Kalshi / Polymarket that, with the buying fee added, costs no more than
+    moneyline ml does: solves price + rate*price*(1-price) <= implied probability."""
+    q, r = implied_prob(ml), EXCHANGE_FEE_RATE
+    price = ((1 + r) - math.sqrt((1 + r) ** 2 - 4 * r * q)) / (2 * r)
+    return int(math.floor(price * 100 + 1e-9))
+
+
+def exchange_line(ml):
+    return f"Kalshi/Polymarket: buy at {exchange_max_cents(ml)}c or less (fee included)"
 
 
 def fmt_clock_et(dt):
@@ -199,7 +224,7 @@ def format_message(kind, bet, ctx, now):
     mins = int((ctx["start"] - now).total_seconds() // 60) if ctx.get("start") else None
     when = f"puck drop {start_txt}" + (f", in about {mins} min" if mins is not None and mins >= 0 else "")
     option = bet.get("price_option")
-    price_text = f"{fmt_ml(option['floor'])} or better" if kind in PRICE_KINDS else fmt_ml(bet["moneyline"])
+    price_text = fmt_floor(option["floor"]) if kind in PRICE_KINDS else fmt_price(bet["moneyline"])
     lines = [f"<b>{head}: {team.upper()} ML {price_text}</b>", f"{where} - {when}"]
 
     model, mkt = float(bet["model_pct"]), float(bet["mlpct"])
@@ -208,13 +233,15 @@ def format_message(kind, bet, ctx, now):
         lines.append(f"{gone}. Model {model:.1%} vs market {mkt:.1%} "
                      f"({(model - mkt) * 100:+.1f} pts).")
         if option:  # still worth taking elsewhere
-            lines.append(f"Still a bet at {fmt_ml(option['floor'])} or better: stake "
+            lines.append(f"Still a bet at {fmt_floor(option['floor'])}: stake "
                          f"{stake_text(option['floor_stake'], ctx)} at {fmt_ml(option['floor'])}")
+            lines.append(exchange_line(option["floor"]))
     elif kind in PRICE_KINDS:
-        lines.append(f"Not a bet at DraftKings {fmt_ml(bet['moneyline'])}")
-        at = [f"{stake_text(option['floor_stake'], ctx)} at {fmt_ml(option['floor'])}"]
+        lines.append(exchange_line(option["floor"]))
+        lines.append(f"Not a bet at DraftKings {fmt_price(bet['moneyline'])}")
+        at = [f"{stake_text(option['floor_stake'], ctx)} at {fmt_price(option['floor'])}"]
         if option["next"] != option["floor"]:
-            at.append(f"{stake_text(option['next_stake'], ctx)} at {fmt_ml(option['next'])}")
+            at.append(f"{stake_text(option['next_stake'], ctx)} at {fmt_price(option['next'])}")
         lines.append("Stake " + ", ".join(at))
         lines.append(f"Model {model:.1%} vs market {mkt:.1%} ({(model - mkt) * 100:+.1f} pts)")
     else:
@@ -226,7 +253,8 @@ def format_message(kind, bet, ctx, now):
         lines.append(f"Model {model:.1%} vs market {mkt:.1%} ({(model - mkt) * 100:+.1f} pts)")
         floor = min_acceptable_moneyline(model, bet["edge_threshold"])
         if floor is not None:
-            lines.append(f"Still a bet at {fmt_ml(floor)} or better")
+            lines.append(f"Still a bet at {fmt_floor(floor)}")
+            lines.append(exchange_line(floor))
     if ctx.get("change_note"):
         lines.append("Changed: " + esc(ctx["change_note"]))
 
@@ -470,7 +498,7 @@ def changes_since_alert(sig, alert, ctx):
                 notes.append(f"{t.upper()} goalie is now {g['name'] if g else 'unlisted'}")
     if alert["moneyline"] is not None and sig["moneyline"] is not None:
         if abs(implied_prob(sig["moneyline"]) - implied_prob(alert["moneyline"])) >= UPDATE_MIN_PROB_MOVE:
-            notes.append(f"line {fmt_ml(alert['moneyline'])} -> {fmt_ml(sig['moneyline'])}")
+            notes.append(f"line {fmt_price(alert['moneyline'])} -> {fmt_price(sig['moneyline'])}")
     return notes
 
 
